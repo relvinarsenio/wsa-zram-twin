@@ -4,6 +4,16 @@ MODDIR=${0%/*}
 [ -d "$MODDIR" ] || MODDIR=/data/adb/modules/wsa_zram_twin
 
 BB=/data/adb/ksu/bin/busybox
+
+# Android's /system/bin/sh (mksh) does 32-bit integer arithmetic, which overflows
+# in the ZRAM size calculation (MemTotal * 1024 * RAM_PERCENT is about 1.5e11).
+# KernelSU runs module hooks and the Manager Action button under BusyBox ash
+# (64-bit); do the same for manual runs such as `su -c .../action.sh apply`.
+ARITH_64BIT=1
+[ "$((2147483647 + 1))" -gt 0 ] 2>/dev/null || ARITH_64BIT=0
+if [ "$ARITH_64BIT" = 0 ] && [ -z "$WSA_ZRAM_TWIN_REEXEC" ] && [ -x "$BB" ]; then
+    WSA_ZRAM_TWIN_REEXEC=1 ASH_STANDALONE=1 exec "$BB" sh "$0" "$@"
+fi
 STATE_DIR=/data/adb/wsa-zram-twin
 LOG_FILE=$STATE_DIR/module.log
 SNAPSHOT_FILE=$STATE_DIR/snapshot.conf
@@ -300,6 +310,11 @@ read_memtotal_kib() {
 }
 
 calculate_device_size() {
+    if [ "$ARITH_64BIT" != 1 ]; then
+        log ERROR "Shell arithmetic is 32-bit (Android /system/bin/sh), so the size calculation would overflow; run through the Manager Action button or with: $BB sh <script>"
+        return 1
+    fi
+
     memtotal_kib=$(read_memtotal_kib)
     is_uint "$memtotal_kib" && [ "$memtotal_kib" -gt 0 ] || {
         log ERROR "Unable to read MemTotal from /proc/meminfo"

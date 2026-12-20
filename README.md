@@ -59,6 +59,8 @@ su -c '/data/adb/modules/wsa_zram_twin/action.sh apply'
 su -c '/data/adb/modules/wsa_zram_twin/action.sh diagnose'
 ```
 
+These commands re-run themselves under KernelSU's BusyBox when the shell is Android's `/system/bin/sh`, because that shell does 32-bit arithmetic and cannot compute the ZRAM size. If BusyBox is missing, they refuse with an explicit error instead of applying a wrong size.
+
 ## Safety and reconfiguration
 
 The module serializes boot-time configuration, the boot-completed re-check and swappiness update, manual apply, and uninstall cleanup with an atomic directory lock. A manual `apply` holds one lock across both ZRAM configuration and swappiness, so uninstall or another apply cannot enter between those steps. The operation lock is a symlink whose target is the owner's PID, so creating the lock and recording its owner is a single atomic step and a lock without an owner never exists. A lock whose owner process is gone is stale and is cleared on the next operation. Clearing is itself serialized by a second atomic lock, and the owner is re-checked after taking it, so two processes cannot both reclaim the same lock. A reclaimer whose process is still alive is never displaced, even if it is suspended: the module would rather wait (and report "Could not acquire operation lock") than risk two owners. If a process is stuck, kill it; `diagnose` shows whether the lock is held.

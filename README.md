@@ -31,12 +31,19 @@ References:
 
 ## Installation
 
-1. Disable or uninstall other modules that configure ZRAM.
-2. Install this ZIP in KernelSU-Next Manager.
-3. Reboot WSA.
-4. Open the module Action button to view status or run diagnostics.
+1. Disable or uninstall other modules that configure ZRAM. The installer warns when it spots one, but that check is a heuristic (it scans only the top-level `.sh` files of installed modules), so it is not a guarantee.
+2. Download `wsa-zram-twin-<version>.zip` from the [Releases](https://github.com/relvinarsenio/wsa-zram-twin/releases) page. Do not use GitHub's "Download ZIP" of the repository: it nests everything in a folder and is not a valid module archive.
+3. Install the ZIP in KernelSU-Next Manager.
+4. Reboot WSA.
+5. Open the module Action button to view status or run diagnostics.
 
-The module ID remains `wsa_zram_twin`, so KernelSU-Next can update the existing installation in place. Persistent state in `/data/adb/wsa-zram-twin/` is retained across module updates.
+The installer requires `/sys/block/zram0`. If `zram1` does not exist yet it also requires `/sys/class/zram-control/hot_add`, and it warns when `hot_remove` is missing because uninstall then cannot remove a module-created `zram1`.
+
+The module ID remains `wsa_zram_twin`, so KernelSU-Next can update the existing installation in place, and the Manager can offer new releases through `update.json`. Persistent state in `/data/adb/wsa-zram-twin/` is retained across module updates.
+
+## Configuration
+
+`config.conf` accepts `RAM_PERCENT`, `SWAPPINESS`, `SWAP_PRIORITY`, and `COMPRESSOR_POLICY` as plain `KEY=VALUE` lines. The file is parsed, not executed as shell code: unknown keys are ignored with a log warning, and `#` comments, quotes, and CRLF line endings are tolerated. Values are validated before anything is changed.
 
 ## Actions
 
@@ -54,7 +61,9 @@ su -c '/data/adb/modules/wsa_zram_twin/action.sh diagnose'
 
 ## Safety and reconfiguration
 
-The module serializes boot-time configuration, boot-completed swappiness updates, manual apply, and uninstall cleanup with an atomic directory lock. A manual `apply` holds one lock across both ZRAM configuration and swappiness, so uninstall or another apply cannot enter between those steps. A stale lock is detected using its PID and can be cleared on the next operation.
+The module serializes boot-time configuration, the boot-completed re-check and swappiness update, manual apply, and uninstall cleanup with an atomic directory lock. A manual `apply` holds one lock across both ZRAM configuration and swappiness, so uninstall or another apply cannot enter between those steps. The operation lock is a symlink whose target is the owner's PID, so creating the lock and recording its owner is a single atomic step and a lock without an owner never exists. A lock whose owner process is gone is stale and is cleared on the next operation. Clearing is itself serialized by a second atomic lock, and the owner is re-checked after taking it, so two processes cannot both reclaim the same lock. A reclaimer whose process is still alive is never displaced, even if it is suspended: the module would rather wait (and report "Could not acquire operation lock") than risk two owners. If a process is stuck, kill it; `diagnose` shows whether the lock is held.
+
+At `boot-completed` the module re-checks the ZRAM configuration in case Android changed swap after `post-fs-data`. It re-applies the configuration when swap is still empty and always applies swappiness, even if the configuration step is refused.
 
 Before changing either active ZRAM swap area, `apply` checks `/proc/swaps`. When a target device contains used swap pages, reconfiguration is refused. Reboot WSA or wait until the target swap usage reaches zero, then retry. If the current configuration already matches the requested settings, `apply` leaves it untouched even when it contains swap pages.
 
@@ -62,11 +71,9 @@ The module snapshots the original ZRAM device configuration before its first cha
 
 Restoring a previously active swap area requires `swapoff` followed by `mkswap` and `swapon`. Linux migrates resident swap pages back into RAM during a successful `swapoff`, so the swap area is re-created empty. The module never attempts to preserve old swap-slot contents. If `swapoff` or restoration fails, the module leaves the remaining restoration state under `/data/adb/wsa-zram-twin/` for diagnosis instead of deleting the snapshot.
 
-### Updating from v1.0.1
+### Upgrading from v1.0.1
 
-The v1.0.1 release did not persist a ZRAM snapshot, but it logged the first observed device sizes, compressors, activation state, and priorities. On an in-place upgrade, v1.0.3 reconstructs the original snapshot from the first v1.0.1 snapshot entries after the most recent successful `Uninstall cleanup finished` marker in `module.log.old` and `module.log`. Entries from an earlier installation generation are ignored. This prevents a fresh installation from reusing stale logs left behind by a previous uninstall. v1.0.1 did not log the original `mem_limit`, so that field cannot be reconstructed. If the relevant log entries are missing or rotated away, the module captures the current state as the restoration baseline and records a warning. The original pre-v1.0.1 ZRAM configuration cannot be recovered automatically in that case.
-
-The existing `original_swappiness` file is retained and reused during an in-place upgrade.
+v1.0.1 did not persist a ZRAM snapshot, and the log-based reconstruction that v1.0.2 and v1.0.3 shipped has been removed. If no snapshot exists, the module captures the current ZRAM state as the restoration baseline and logs it. On a device that already ran v1.0.1, that baseline is the module-configured state, so uninstalling will not return zram0 to its pre-module values, and an existing `zram1` is preserved instead of removed. An existing `original_swappiness` file is retained and reused.
 
 ## Diagnostics and logs
 

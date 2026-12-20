@@ -1,6 +1,7 @@
 id=wsa_zram_twin
 name=WSA ZRAM Twin
-version=1.0.3
-versionCode=103
+version=1.0.4
+versionCode=104
 author=Alfie Ardinata
 description=Two parallel ZRAM swap devices with persistent restoration, safe reconfiguration, diagnostics, and automatic LZO compressor selection.
+updateJson=https://raw.githubusercontent.com/relvinarsenio/wsa-zram-twin/main/update.json

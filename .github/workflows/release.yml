@@ -1,0 +1,55 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Tag, module.prop and update.json must agree
+        run: |
+          set -eu
+          tag="$GITHUB_REF_NAME"
+          prop_version=$(sed -n 's/^version=//p' module.prop | tr -d '\r')
+          prop_code=$(sed -n 's/^versionCode=//p' module.prop | tr -d '\r')
+          case "$prop_code" in
+            ''|*[!0-9]*|0) echo "module.prop versionCode must be a positive integer, got '$prop_code'"; exit 1 ;;
+          esac
+          jq -e '(.versionCode | type == "number") and .versionCode > 0 and .versionCode == (.versionCode | floor)' update.json >/dev/null \
+            || { echo "update.json versionCode must be a positive JSON integer"; exit 1; }
+          json_version=$(jq -r .version update.json)
+          json_code=$(jq -r .versionCode update.json)
+          json_zip=$(jq -r .zipUrl update.json)
+          expected_zip="https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}/wsa-zram-twin-${tag}.zip"
+          [ "$prop_version" = "${tag#v}" ]      || { echo "module.prop version '$prop_version' != tag '$tag'"; exit 1; }
+          [ "$json_version" = "$prop_version" ] || { echo "update.json version '$json_version' != module.prop '$prop_version'"; exit 1; }
+          [ "$json_code" = "$prop_code" ]       || { echo "update.json versionCode '$json_code' != module.prop '$prop_code'"; exit 1; }
+          [ "$json_zip" = "$expected_zip" ]     || { echo "update.json zipUrl '$json_zip' != expected '$expected_zip'"; exit 1; }
+
+      - name: Syntax check scripts
+        run: |
+          for script in *.sh; do sh -n "$script" || exit 1; done
+
+      - name: ShellCheck (advisory)
+        continue-on-error: true
+        run: shellcheck -s sh -S warning ./*.sh
+
+      - name: Build module zip
+        run: |
+          zip -r9 "wsa-zram-twin-${GITHUB_REF_NAME}.zip" . \
+            -x '.git/*' '.github/*' 'update.json'
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "wsa-zram-twin-${GITHUB_REF_NAME}.zip" --generate-notes

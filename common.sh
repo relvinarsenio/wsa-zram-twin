@@ -9,14 +9,16 @@ LOG_FILE=$STATE_DIR/module.log
 SNAPSHOT_FILE=$STATE_DIR/snapshot.conf
 OWNED_ZRAM1=$STATE_DIR/zram1.created
 ORIGINAL_SWAPPINESS=$STATE_DIR/original_swappiness
-LOCK_DIR=$STATE_DIR/lock
+# Locks are symlinks whose target is the owner PID. Creating one is a single
+# atomic call that also records the owner, so a lock without an owner never exists.
+LOCK_LINK=$STATE_DIR/op.lock
+REAP_LINK=$STATE_DIR/op.lock.reap
+LEGACY_LOCK_DIR=$STATE_DIR/lock
 CONFIG_FILE=$MODDIR/config.conf
 
 umask 077
 mkdir -p "$STATE_DIR" 2>/dev/null
 chmod 700 "$STATE_DIR" 2>/dev/null
-
-[ -f "$CONFIG_FILE" ] && . "$CONFIG_FILE"
 
 RAM_PERCENT=${RAM_PERCENT:-75}
 SWAPPINESS=${SWAPPINESS:-80}
@@ -99,39 +101,132 @@ is_int() {
     esac
 }
 
+# Reads KEY=VALUE pairs for the four supported settings without executing the
+# file as shell code. Tolerates CRLF line endings, spaces around "=", quotes,
+# and trailing "# comments". Values are validated later by validate_config.
+load_config_file() {
+    cfg_file=$1
+    [ -r "$cfg_file" ] || return 0
+
+    while IFS='=' read -r cfg_key cfg_value || [ -n "$cfg_key" ]; do
+        cfg_key=$(printf '%s' "$cfg_key" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+        case "$cfg_key" in
+            ''|'#'*) continue ;;
+        esac
+        cfg_value=$(printf '%s' "$cfg_value" | tr -d '\r' | sed \
+            -e 's/[[:space:]]*#.*$//' \
+            -e 's/^[[:space:]]*//' \
+            -e 's/[[:space:]]*$//' \
+            -e 's/^"\(.*\)"$/\1/' \
+            -e "s/^'\\(.*\\)'\$/\\1/")
+
+        case "$cfg_key" in
+            RAM_PERCENT) RAM_PERCENT=$cfg_value ;;
+            SWAPPINESS) SWAPPINESS=$cfg_value ;;
+            SWAP_PRIORITY) SWAP_PRIORITY=$cfg_value ;;
+            COMPRESSOR_POLICY) COMPRESSOR_POLICY=$cfg_value ;;
+            *) log WARN "Ignoring unknown config key '$cfg_key' in $cfg_file" ;;
+        esac
+    done < "$cfg_file"
+    return 0
+}
+
+load_config_file "$CONFIG_FILE"
+
+# Atomically creates $1 as a symlink to this process's PID. Fails if the name is
+# taken. If the name is a directory, ln would silently create the link *inside*
+# it and look successful, so the result is verified and undone.
+create_pid_link() {
+    ln -s "$$" "$1" 2>/dev/null || return 1
+    if [ "$(readlink "$1" 2>/dev/null)" != "$$" ]; then
+        rm -f "$1/$$" 2>/dev/null
+        return 1
+    fi
+    return 0
+}
+
+# Prints nothing when the lock is absent.
+read_lock_pid() {
+    lock_read_pid=$(readlink "$LOCK_LINK" 2>/dev/null)
+}
+
+lock_owner_alive() {
+    is_uint "$1" && [ "$1" -gt 1 ] && kill -0 "$1" 2>/dev/null || return 1
+    if [ -r "/proc/$1/cmdline" ]; then
+        owner_command=$(tr '\000' ' ' < "/proc/$1/cmdline" 2>/dev/null)
+        case "$owner_command" in
+            *wsa_zram_twin*|*wsa-zram-twin*) return 0 ;;
+        esac
+        return 1
+    fi
+    return 0
+}
+
+# v1.0.3 and earlier used a directory lock. Nothing can still own one after the
+# reboot that activates this version, so remove a leftover.
+cleanup_legacy_lock() {
+    [ -d "$LEGACY_LOCK_DIR" ] || return 0
+    rm -f "$LEGACY_LOCK_DIR/pid" 2>/dev/null
+    rmdir "$LEGACY_LOCK_DIR" 2>/dev/null
+}
+
+# A reclaimer whose process is gone is removed. A reclaimer whose process is
+# still alive is never displaced, however long it takes: taking over a live
+# (for example suspended) reclaimer would break exclusivity, which is worse than
+# waiting. Reclaiming normally takes milliseconds.
+expire_abandoned_reaper() {
+    reap_owner=$(readlink "$REAP_LINK" 2>/dev/null)
+    [ -n "$reap_owner" ] || return 0
+    lock_owner_alive "$reap_owner" && return 0
+    rm -f "$REAP_LINK" 2>/dev/null
+    log WARN "Cleared an abandoned stale-lock reclaimer (pid=$reap_owner)"
+}
+
+# Exclusive stale-lock reclamation. Only the holder of $REAP_LINK may remove a
+# lock it did not create, and it re-reads and re-validates the owner after
+# taking that right, so a lock re-created by someone else in the meantime is
+# never removed.
+# Returns: 0 reclaimed, 1 nothing to reclaim (retry now), 2 reclaimer busy.
+reap_stale_lock() {
+    if ! create_pid_link "$REAP_LINK"; then
+        expire_abandoned_reaper
+        return 2
+    fi
+
+    # Decide from this single read. A second look at the lock (for example
+    # "does it exist?") could observe a different lock that another process
+    # created in between, and removing that one would break exclusivity.
+    read_lock_pid
+    if [ -z "$lock_read_pid" ] || lock_owner_alive "$lock_read_pid"; then
+        rm -f "$REAP_LINK" 2>/dev/null
+        return 1
+    fi
+
+    rm -f "$LOCK_LINK" 2>/dev/null
+    log WARN "Cleared stale operation lock (pid=${lock_read_pid:-none})"
+    rm -f "$REAP_LINK" 2>/dev/null
+    return 0
+}
+
 acquire_lock() {
+    cleanup_legacy_lock
+
     lock_attempt=0
     while [ "$lock_attempt" -lt 3 ]; do
-        if mkdir "$LOCK_DIR" 2>/dev/null; then
-            printf '%s\n' "$$" > "$LOCK_DIR/pid" || {
-                rmdir "$LOCK_DIR" 2>/dev/null
-                log ERROR "Could not persist lock owner"
-                return 1
-            }
+        if create_pid_link "$LOCK_LINK"; then
             LOCK_HELD=1
             return 0
         fi
 
-        lock_pid=$(cat "$LOCK_DIR/pid" 2>/dev/null)
-        lock_is_alive=0
-        if is_uint "$lock_pid" && [ "$lock_pid" -gt 1 ] && kill -0 "$lock_pid" 2>/dev/null; then
-            if [ -r "/proc/$lock_pid/cmdline" ]; then
-                lock_command=$(tr '\000' ' ' < "/proc/$lock_pid/cmdline" 2>/dev/null)
-                case "$lock_command" in
-                    *wsa_zram_twin*|*wsa-zram-twin*) lock_is_alive=1 ;;
-                esac
-            else
-                lock_is_alive=1
-            fi
-        fi
-
-        if [ "$lock_is_alive" = 1 ]; then
-            log WARN "Another WSA ZRAM Twin operation is running (pid=$lock_pid)"
+        read_lock_pid
+        if lock_owner_alive "$lock_read_pid"; then
+            log WARN "Another WSA ZRAM Twin operation is running (pid=$lock_read_pid)"
             return 1
         fi
 
-        rm -f "$LOCK_DIR/pid" 2>/dev/null
-        rmdir "$LOCK_DIR" 2>/dev/null
+        reap_stale_lock
+        reap_status=$?
+        [ "$reap_status" = 2 ] && sleep 1
         lock_attempt=$((lock_attempt + 1))
     done
 
@@ -141,10 +236,9 @@ acquire_lock() {
 
 release_lock() {
     [ "$LOCK_HELD" = 1 ] || return 0
-    lock_pid=$(cat "$LOCK_DIR/pid" 2>/dev/null)
-    if [ "$lock_pid" = "$$" ]; then
-        rm -f "$LOCK_DIR/pid" 2>/dev/null
-        rmdir "$LOCK_DIR" 2>/dev/null
+    read_lock_pid
+    if [ "$lock_read_pid" = "$$" ]; then
+        rm -f "$LOCK_LINK" 2>/dev/null
     fi
     LOCK_HELD=0
 }
@@ -473,117 +567,10 @@ load_original_snapshot() {
     return 0
 }
 
-find_legacy_snapshot_line() {
-    legacy_device_id=$1
-    legacy_snapshot_line=$(cat "$LOG_FILE.old" "$LOG_FILE" 2>/dev/null | awk -v key="Snapshot zram${legacy_device_id}:" '
-        /Uninstall cleanup finished/ { snapshot = "" }
-        snapshot == "" && index($0, key) > 0 { snapshot = $0 }
-        END { if (snapshot != "") print snapshot }
-    ')
-    [ -n "$legacy_snapshot_line" ] || return 1
-    printf '%s\n' "$legacy_snapshot_line"
-}
-
-legacy_log_has_created_zram1() {
-    cat "$LOG_FILE.old" "$LOG_FILE" 2>/dev/null | awk '
-        /Uninstall cleanup finished/ { created = 0 }
-        /Created \/sys\/block\/zram1 through zram-control hot_add/ { created = 1 }
-        END { exit !created }
-    '
-}
-
-legacy_field() {
-    legacy_wanted_key=$1
-    legacy_line_value=$2
-    for legacy_token in $legacy_line_value; do
-        case "$legacy_token" in
-            "$legacy_wanted_key"=*)
-                printf '%s' "${legacy_token#*=}"
-                return 0
-                ;;
-        esac
-    done
-    return 1
-}
-
-migrate_legacy_snapshot() {
-    legacy_zram0_line=$(find_legacy_snapshot_line 0)
-    if [ -z "$legacy_zram0_line" ]; then
-        return 1
-    fi
-
-    O0_EXISTS=$(legacy_field exists "$legacy_zram0_line")
-    O0_SIZE=$(legacy_field disksize "$legacy_zram0_line")
-    O0_ALGORITHM=$(legacy_field algorithm "$legacy_zram0_line")
-    O0_MEM_LIMIT=unknown
-    O0_ACTIVE_PATH=$(legacy_field active "$legacy_zram0_line")
-    O0_PRIORITY=$(legacy_field priority "$legacy_zram0_line")
-    [ "$O0_ACTIVE_PATH" = no ] && O0_ACTIVE_PATH=
-    [ "$O0_ALGORITHM" = unknown ] && O0_ALGORITHM=
-    [ "$O0_SIZE" = unknown ] && O0_SIZE=0
-    [ "$O0_PRIORITY" = default ] && O0_PRIORITY=
-
-    case "$O0_EXISTS" in
-        1) ;;
-        *) return 1 ;;
-    esac
-
-    MIGRATED_OWNS_ZRAM1=0
-    legacy_zram1_line=$(find_legacy_snapshot_line 1)
-    if [ -n "$legacy_zram1_line" ]; then
-        O1_EXISTS=$(legacy_field exists "$legacy_zram1_line")
-        O1_SIZE=$(legacy_field disksize "$legacy_zram1_line")
-        O1_ALGORITHM=$(legacy_field algorithm "$legacy_zram1_line")
-        O1_MEM_LIMIT=unknown
-        O1_ACTIVE_PATH=$(legacy_field active "$legacy_zram1_line")
-        O1_PRIORITY=$(legacy_field priority "$legacy_zram1_line")
-        [ "$O1_ACTIVE_PATH" = no ] && O1_ACTIVE_PATH=
-        [ "$O1_ALGORITHM" = unknown ] && O1_ALGORITHM=
-        [ "$O1_SIZE" = unknown ] && O1_SIZE=0
-        [ "$O1_PRIORITY" = default ] && O1_PRIORITY=
-        case "$O1_EXISTS" in
-            1) ;;
-            0)
-                if legacy_log_has_created_zram1; then
-                    MIGRATED_OWNS_ZRAM1=1
-                fi
-                ;;
-            *) return 1 ;;
-        esac
-    elif legacy_log_has_created_zram1; then
-        O1_EXISTS=0
-        O1_SIZE=0
-        O1_ALGORITHM=
-        O1_MEM_LIMIT=unknown
-        O1_ACTIVE_PATH=
-        O1_PRIORITY=
-        MIGRATED_OWNS_ZRAM1=1
-    else
-        capture_current_device 1
-        set_original_from_current 1
-        log WARN "Legacy v1.0.1 log has no zram1 ownership record; current zram1 state will be preserved conservatively"
-    fi
-
-    save_original_snapshot || return 1
-    if [ "$MIGRATED_OWNS_ZRAM1" = 1 ]; then
-        printf '1\n' > "$OWNED_ZRAM1" || {
-            log ERROR "Migrated snapshot was saved, but zram1 ownership marker could not be persisted; cleanup will preserve zram1"
-            return 1
-        }
-        chmod 600 "$OWNED_ZRAM1" 2>/dev/null
-    fi
-    log WARN "Migrated active v1.0.1 snapshot from logs. Original mem_limit was not logged and cannot be reconstructed"
-    return 0
-}
-
 ensure_original_snapshot() {
     [ -f "$SNAPSHOT_FILE" ] && return 0
 
-    if migrate_legacy_snapshot; then
-        return 0
-    fi
-
-    log WARN "No legacy snapshot found; capturing the current ZRAM state as the restoration baseline"
+    log INFO "No snapshot found; capturing the current ZRAM state as the restoration baseline"
     capture_current_device 0
     capture_current_device 1
     set_original_from_current 0
@@ -1149,6 +1136,24 @@ apply_swappiness() {
     return "$swappiness_status"
 }
 
+# Boot-completed re-check. Android may have touched swap after post-fs-data, so
+# verify the ZRAM configuration is still in place and re-apply it if it is not
+# (apply refuses while swap holds data). Swappiness is applied either way: a
+# configuration failure must not leave vm.swappiness at the Android default.
+apply_boot_completed() {
+    acquire_lock || return 1
+
+    boot_status=0
+    if ! apply_configuration_locked; then
+        log WARN "Boot-completed re-check: ZRAM configuration is not in the requested state"
+        boot_status=1
+    fi
+    apply_swappiness_locked || boot_status=1
+
+    release_lock
+    return "$boot_status"
+}
+
 apply_all() {
     acquire_lock || return 1
 
@@ -1354,7 +1359,7 @@ diagnose() {
         diagnose_failed=1
     fi
 
-    if [ -d "$LOCK_DIR" ]; then
+    if [ -L "$LOCK_LINK" ]; then
         print_check 'Operation lock' 'currently held [WARN]'
     else
         print_check 'Operation lock' 'free [OK]'
